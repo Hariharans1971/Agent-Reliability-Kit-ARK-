@@ -154,7 +154,8 @@ See the full [CLI reference](docs/CLI.md) for usage details.
 
 | Command | Purpose |
 |---|---|
-| `ark inspect TRACE` | Summarize event count, types, duration, and token totals |
+| `ark --version` | Print the installed ARK version |
+| `ark inspect TRACE` | Summarize event count, types, duration, and token totals (`--json` for machine-readable output) |
 | `ark diff EXPECTED ACTUAL` | Report changed, added, or removed event positions |
 | `ark diff EXPECTED ACTUAL --ignore-path inputs.request_id` | Ignore a selected dynamic field; repeat the flag for more paths |
 | `ark diff EXPECTED ACTUAL --show-paths` | Show nested added, removed, and changed fields for each changed event |
@@ -221,6 +222,9 @@ Trace files may contain prompts, tool arguments, identifiers, or sensitive custo
 
 - [Trace format](docs/TRACE_FORMAT.md)
 - [Policy contracts](docs/POLICY_CONTRACTS.md)
+- [Examples and expected exit codes](examples/README.md)
+- [Troubleshooting](docs/TROUBLESHOOTING.md)
+- [Good first issue proposals](docs/GOOD_FIRST_ISSUES.md)
 - [Architecture and limitations](docs/ARCHITECTURE.md)
 - [Why ARK? Project positioning and related tools](docs/WHY_ARK.md)
 - [Roadmap](docs/ROADMAP.md)

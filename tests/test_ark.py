@@ -235,6 +235,180 @@ class ARKTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, ":1:"):
                 load_trace(target)
 
+    def test_recorder_rejects_bool_non_finite_and_invalid_types(self):
+        trace = TraceRecorder("unit-test")
+        for kwargs in (
+            {"kind": 123, "name": "lookup"},
+            {"kind": "tool", "name": None},
+            {"kind": "tool", "name": "lookup", "duration_ms": True},
+            {"kind": "tool", "name": "lookup", "duration_ms": float("nan")},
+            {"kind": "tool", "name": "lookup", "duration_ms": float("inf")},
+            {"kind": "tool", "name": "lookup", "token_usage": {"total_tokens": True}},
+            {"kind": "tool", "name": "lookup", "token_usage": {"": 1}},
+            {"kind": "tool", "name": "lookup", "inputs": ["not-a-dict"]},
+            {"kind": "tool", "name": "lookup", "metadata": "not-a-dict"},
+            {"kind": "tool", "name": "lookup", "outputs": {"score": float("nan")}},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                trace.record(**kwargs)
+
+    def test_diff_distinguishes_booleans_from_integers(self):
+        expected = [{"kind": "tool", "name": "check", "inputs": {}, "outputs": {"ok": True}}]
+        actual = [{"kind": "tool", "name": "check", "inputs": {}, "outputs": {"ok": 1}}]
+        result = diff_traces(expected, actual, include_paths=True)[0]
+        self.assertEqual(result["status"], "changed")
+        self.assertEqual(result["changed_paths"][0]["path"], "outputs.ok")
+        self.assertEqual(result["changed_paths"][0]["status"], "changed")
+
+    def test_evaluate_trace_rejects_negative_min_steps_and_non_dict_events(self):
+        with self.assertRaisesRegex(ValueError, "non-negative integer"):
+            evaluate_trace([], min_steps=-1)
+        with self.assertRaisesRegex(ValueError, "must be a dictionary"):
+            evaluate_trace(["bad"], min_steps=1)  # type: ignore[list-item]
+
+    def test_license_contains_complete_mit_text_and_py_typed_exists(self):
+        root = Path(__file__).resolve().parents[1]
+        license_text = " ".join((root / "LICENSE").read_text(encoding="utf-8").split())
+        self.assertIn("MIT License", license_text)
+        self.assertIn("Copyright (c) 2026 Hariharan S.", license_text)
+        self.assertIn("IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE", license_text)
+        self.assertTrue((root / "ark" / "py.typed").is_file())
+
+    def test_recorder_rejects_mixed_keys_bad_tags_and_huge_duration(self):
+        # H2: mixed dict keys fail at record() time (matching save()'s sort_keys=True)
+        trace = TraceRecorder("mixed")
+        with self.assertRaisesRegex(ValueError, "not strictly JSON-serializable"):
+            trace.record("tool", "t", outputs={1: "a", "b": 2})
+        # L5: invalid tags rejected at initialization
+        with self.assertRaisesRegex(ValueError, "not strictly JSON-serializable"):
+            TraceRecorder("bad-tags", tags={"bad": float("nan")})
+        # M6: huge int duration_ms raises ValueError, not OverflowError
+        with self.assertRaisesRegex(ValueError, "finite non-negative number"):
+            trace.record("tool", "huge", duration_ms=10**400)
+
+    def test_recorder_isolates_snapshots_from_caller_mutation(self):
+        # H3: post-record mutation of tags, inputs, outputs, metadata, token_usage does not leak
+        tags = {"env": "dev"}
+        inputs = {"nested": {"id": 1}}
+        outputs = {"items": [1, 2]}
+        meta = {"extra": ["a"]}
+        usage = {"total_tokens": 5}
+        trace = TraceRecorder("iso", tags=tags)
+        returned = trace.record("tool", "step", inputs=inputs, outputs=outputs, token_usage=usage, metadata=meta)
+        tags["env"] = "mutated"
+        inputs["nested"]["id"] = 99
+        outputs["items"].append(3)
+        meta["extra"].append("b")
+        usage["total_tokens"] = 999
+        returned["outputs"]["items"].append(4)
+        self.assertEqual(trace.tags, {"env": "dev"})
+        self.assertEqual(trace.events[0]["inputs"], {"nested": {"id": 1}})
+        self.assertEqual(trace.events[0]["outputs"], {"items": [1, 2]})
+        self.assertEqual(trace.events[0]["metadata"]["tags"], {"env": "dev"})
+        self.assertEqual(trace.events[0]["metadata"]["extra"], ["a"])
+        self.assertEqual(trace.events[0]["token_usage"], {"total_tokens": 5})
+
+    def test_recorder_save_is_atomic_and_preserves_existing_file_on_failure(self):
+        # H3: failed save must neither corrupt existing file nor create partial new file or leftover .tmp
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp) / "existing.jsonl"
+            existing.write_text("ORIGINAL-CONTENT\n", encoding="utf-8")
+            missing = Path(tmp) / "new.jsonl"
+
+            trace = TraceRecorder("atomic")
+            trace.record("tool", "ok", outputs={"ok": True})
+            # Force save failure after a valid first event
+            trace.events.append({"event_id": "2", "run_id": "r", "timestamp": "t", "kind": "tool", "name": "bad", "outputs": {"x": float("nan")}})
+
+            with self.assertRaises(ValueError):
+                trace.save(existing)
+            self.assertEqual(existing.read_text(encoding="utf-8"), "ORIGINAL-CONTENT\n")
+
+            with self.assertRaises(ValueError):
+                trace.save(missing)
+            self.assertFalse(missing.exists())
+            self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
+
+    def test_load_trace_rejects_nan_and_infinity_constants(self):
+        # H4: strict RFC 8259 JSON parsing across NaN, Infinity, -Infinity
+        base = '"event_id":"1","run_id":"1","timestamp":"t","kind":"tool","name":"x"'
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "bad.jsonl"
+                target.write_text("{" + base + f',"outputs":{{"v":{token}}}' + "}\n", encoding="utf-8")
+                with self.subTest(token=token), self.assertRaisesRegex(ValueError, f":1:.*{token}"):
+                    load_trace(target)
+
+    def test_load_trace_reports_path_on_invalid_utf8_and_loads_valid_utf8(self):
+        # R-M3
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "invalid-utf8.jsonl"
+            bad.write_bytes(b"\xff\xfe\x00\x00")
+            with self.assertRaises(ValueError) as ctx:
+                load_trace(bad)
+            self.assertIn(str(bad), str(ctx.exception))
+            self.assertIn("UTF-8", str(ctx.exception))
+            self.assertIsInstance(ctx.exception.__cause__, UnicodeDecodeError)
+
+            good = Path(tmp) / "valid-utf8.jsonl"
+            rec = {"event_id": "1", "run_id": "r", "timestamp": "t", "kind": "tool", "name": "日本語🚀"}
+            good.write_text(__import__("json").dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
+            self.assertEqual(load_trace(good)[0]["name"], "日本語🚀")
+
+    def test_diff_handles_unicode_digits_and_no_sentinel_leak(self):
+        # M1: Unicode digits must not crash _is_ascii_index / int()
+        result = diff_traces(
+            [{"kind": "tool", "name": "x", "outputs": {"items": [1, 2]}}],
+            [{"kind": "tool", "name": "x", "outputs": {"items": [1, 2]}}],
+            ignore_paths=["outputs.items.²"],
+        )
+        self.assertEqual(result[0]["status"], "same")
+
+        # M2: ignoring out-of-bounds index on unequal list must not leak synthetic sentinel
+        unequal = diff_traces(
+            [{"kind": "tool", "name": "x", "outputs": {"items": ["a"]}}],
+            [{"kind": "tool", "name": "x", "outputs": {"items": ["a", "b"]}}],
+            ignore_paths=["outputs.items.1"],
+            include_paths=True,
+        )[0]
+        self.assertEqual(unequal["status"], "changed")
+        self.assertEqual(unequal["changed_paths"][0]["actual"], "b")
+        self.assertNotIn("ARK:IGNORED", str(unequal))
+
+        # Paired list-index ignore still reports "same" without any sentinel
+        paired = diff_traces(
+            [{"kind": "tool", "name": "x", "outputs": {"items": ["a", "secret-1"]}}],
+            [{"kind": "tool", "name": "x", "outputs": {"items": ["a", "secret-2"]}}],
+            ignore_paths=["outputs.items.1"],
+        )[0]
+        self.assertEqual(paired["status"], "same")
+
+    def test_diff_ignores_numeric_dict_key_without_leaking(self):
+        res = diff_traces(
+            [{"kind": "tool", "name": "x", "outputs": {"1": "old", "keep": "v"}}],
+            [{"kind": "tool", "name": "x", "outputs": {"1": "new", "keep": "v"}}],
+            ignore_paths=["outputs.1"],
+        )[0]
+        self.assertEqual(res["status"], "same")
+
+    def test_redact_respects_explicit_empty_sensitive_keys(self):
+        # L4: explicit empty set disables default key redaction instead of falling back
+        data = {"api_key": "not-redacted"}
+        self.assertEqual(redact(data, sensitive_keys=set()), {"api_key": "not-redacted"})
+        self.assertEqual(redact(data), {"api_key": "[REDACTED]"})
+
+    def test_evaluate_trace_rejects_empty_required_event_name(self):
+        # L3
+        with self.assertRaisesRegex(ValueError, "non-empty strings"):
+            evaluate_trace([{"name": "ok"}], required_names=[""])
+
+    def test_action_pins_setup_python_sha_and_guards_leading_dash(self):
+        # M8
+        root = Path(__file__).resolve().parents[1]
+        action = (root / "action.yml").read_text(encoding="utf-8")
+        self.assertIn("actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0", action)
+        self.assertIn('""|-*)', action)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,7 +21,7 @@ runs:
   using: "composite"
   steps:
     - name: Set up Python
-      uses: actions/setup-python@v7
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
       with:
         python-version: ${{ inputs.python-version }}
 
@@ -34,4 +34,18 @@ runs:
       env:
         ARK_TRACE: ${{ inputs.trace }}
         ARK_POLICY: ${{ inputs.policy }}
-      run: ark policy "$ARK_TRACE" --policy "$ARK_POLICY"
+      run: |
+        set -euo pipefail
+        case "$ARK_TRACE" in
+          ""|-*)
+            echo "::error::trace path must be non-empty and must not start with '-'"
+            exit 2
+            ;;
+        esac
+        case "$ARK_POLICY" in
+          ""|-*)
+            echo "::error::policy path must be non-empty and must not start with '-'"
+            exit 2
+            ;;
+        esac
+        ark policy "$ARK_TRACE" --policy "$ARK_POLICY"

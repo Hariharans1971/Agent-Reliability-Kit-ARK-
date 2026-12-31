@@ -7,26 +7,30 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
+from . import __version__
 from .diff import diff_traces
 from .evaluate import evaluate_trace
 from .io import load_trace
-from .policy import evaluate_policy, load_policy
+from .policy import count_event_tokens, evaluate_policy, load_policy
 
 
-def _event_token_count(event: dict) -> int:
-    """Count recorded tokens without adding an aggregate to its subtotals."""
-    usage = event.get("token_usage") or {}
-    if "total_tokens" in usage:
-        return usage["total_tokens"]
-    return sum(usage.values())
+def _safe_print(text: str, stream=None) -> None:
+    """Write text to stdout/stderr without raising UnicodeEncodeError on narrow encodings."""
+    target = sys.stdout if stream is None else stream
+    try:
+        target.write(text + "\n")
+    except UnicodeEncodeError:
+        encoding = getattr(target, "encoding", None) or "ascii"
+        safe_text = text.encode(encoding, errors="backslashreplace").decode(encoding)
+        target.write(safe_text + "\n")
 
 
 def _print_results(results: list[dict], as_json: bool = False) -> bool:
     if as_json:
-        print(json.dumps(results, indent=2))
+        _safe_print(json.dumps(results, indent=2))
     else:
         for item in results:
-            print(f"[{'PASS' if item['passed'] else 'FAIL'}] {item['name']}: {item['message']}")
+            _safe_print(f"[{'PASS' if item['passed'] else 'FAIL'}] {item['name']}: {item['message']}")
     return all(item["passed"] for item in results)
 
 
@@ -73,10 +77,16 @@ def main(argv: list[str] | None = None) -> int:
         prog="ark",
         description="Inspect and regression-test AI-agent JSONL traces.",
     )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     inspect_parser = sub.add_parser("inspect", help="summarize a trace")
     inspect_parser.add_argument("trace")
+    inspect_parser.add_argument("--json", action="store_true", help="output JSON summary")
 
     diff_parser = sub.add_parser("diff", help="compare two traces")
     diff_parser.add_argument("expected")
@@ -110,11 +120,28 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "inspect":
             events = load_trace(args.trace)
-            kinds = Counter(event.get("kind", "unknown") for event in events)
-            duration = sum(event.get("duration_ms") or 0 for event in events)
-            tokens = sum(_event_token_count(event) for event in events)
-            print(f"Trace: {args.trace}\nEvents: {len(events)}\nKinds: {dict(kinds)}")
-            print(f"Recorded duration: {duration:.2f} ms\nRecorded tokens: {tokens}")
+            kinds = dict(Counter(event.get("kind", "unknown") for event in events))
+            duration = float(sum(event.get("duration_ms") or 0 for event in events))
+            tokens = sum(
+                count_event_tokens(event, index) or 0
+                for index, event in enumerate(events)
+            )
+            if args.json:
+                _safe_print(
+                    json.dumps(
+                        {
+                            "trace": args.trace,
+                            "events": len(events),
+                            "kinds": kinds,
+                            "duration_ms": duration,
+                            "tokens": tokens,
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                _safe_print(f"Trace: {args.trace}\nEvents: {len(events)}\nKinds: {kinds}")
+                _safe_print(f"Recorded duration: {duration:.2f} ms\nRecorded tokens: {tokens}")
             return 0
 
         if args.command == "diff":
@@ -127,25 +154,25 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 if item["status"] != "same"
             ]
-            print(f"Differences: {len(differences)}")
+            _safe_print(f"Differences: {len(differences)}")
             for item in differences:
-                print(f"\n[{item['status'].upper()}] event index {item['index']}")
+                _safe_print(f"\n[{item['status'].upper()}] event index {item['index']}")
                 if args.show_paths:
                     for change in item.get("changed_paths", []):
                         expected_value = json.dumps(change["expected"], sort_keys=True)
                         actual_value = json.dumps(change["actual"], sort_keys=True)
-                        print(
+                        _safe_print(
                             f"  {change['status'].upper():7} {change['path']}: "
                             f"{expected_value} -> {actual_value}"
                         )
                 else:
-                    print("expected:", json.dumps(item["expected"], sort_keys=True))
-                    print("actual:  ", json.dumps(item["actual"], sort_keys=True))
+                    _safe_print("expected: " + json.dumps(item["expected"], sort_keys=True))
+                    _safe_print("actual:   " + json.dumps(item["actual"], sort_keys=True))
             return 1 if differences else 0
 
         if args.command == "evaluate":
             if args.min_steps < 0:
-                print("--min-steps must be >= 0", file=sys.stderr)
+                _safe_print("--min-steps must be >= 0", sys.stderr)
                 return 2
             results = evaluate_trace(load_trace(args.trace), args.min_steps, args.require)
             return 0 if _report_results(results, args.json, args.junit_xml, "ark evaluate") else 1
@@ -153,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
         results = evaluate_policy(load_trace(args.trace), load_policy(args.policy_file))
         return 0 if _report_results(results, args.json, args.junit_xml, "ark policy") else 1
     except (OSError, ValueError) as exc:
-        print(f"ark: {exc}", file=sys.stderr)
+        _safe_print(f"ark: {exc}", sys.stderr)
         return 2
 
 
