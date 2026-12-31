@@ -37,3 +37,6 @@ ark = "ark.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["ark*"]
+
+[tool.setuptools.package-data]
+ark = ["py.typed"]

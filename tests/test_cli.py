@@ -171,6 +171,92 @@ class PolicyCliTests(unittest.TestCase):
                 code = main(["policy", str(trace), "--policy", str(policy)])
             self.assertEqual(code, 2)
 
+    def test_version_flag_outputs_package_version(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as ctx:
+            main(["--version"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertEqual(output.getvalue().strip(), "ark 0.1.0")
+
+    def test_inspect_json_outputs_summary_object(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = TraceRecorder("inspect-json-test")
+            trace.record(
+                "llm",
+                "completion",
+                inputs={},
+                outputs={"ok": True},
+                duration_ms=12.5,
+                token_usage={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            )
+            path = trace.save(Path(tmp) / "trace.jsonl")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = main(["inspect", str(path), "--json"])
+            self.assertEqual(code, 0)
+            payload = json.loads(output.getvalue())
+            self.assertEqual(payload["events"], 1)
+            self.assertEqual(payload["kinds"], {"llm": 1})
+            self.assertEqual(payload["duration_ms"], 12.5)
+            self.assertEqual(payload["tokens"], 15)
+
+    def test_inspect_json_preserves_submillisecond_duration_precision(self):
+        # L2
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = TraceRecorder("precision")
+            trace.record("tool", "fast", duration_ms=0.004)
+            path = trace.save(Path(tmp) / "trace.jsonl")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = main(["inspect", str(path), "--json"])
+            self.assertEqual(code, 0)
+            payload = json.loads(output.getvalue())
+            self.assertEqual(payload["duration_ms"], 0.004)
+            self.assertIsInstance(payload["duration_ms"], float)
+
+    def test_evaluate_rejects_empty_require_name_with_exit_two(self):
+        # L3
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = self._make_trace(tmp, "lookup")
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = main(["evaluate", str(trace), "--require", ""])
+            self.assertEqual(code, 2)
+
+    def test_cli_preserves_exit_codes_on_cp1252_stdout_with_unicode_events(self):
+        # H1: simulate narrow Windows cp1252 stdout across all four subcommands.
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_a = self._make_trace(tmp, "日本語🚀")
+            trace_b_rec = TraceRecorder("cli-b")
+            trace_b_rec.record("tool", "other", inputs={}, outputs={"ok": True}, duration_ms=2)
+            trace_b = trace_b_rec.save(Path(tmp) / "trace_b.jsonl")
+            policy = self._make_policy(tmp, {"allowed_events": ["lookup"]})
+
+            cases = [
+                (["inspect", str(trace_a)], 0),
+                (["diff", str(trace_a), str(trace_b)], 1),
+                (["evaluate", str(trace_a), "--min-steps", "5"], 1),
+                (["policy", str(trace_a), "--policy", str(policy)], 1),
+            ]
+            for argv, expected_code in cases:
+                buf = io.BytesIO()
+                stream = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+                with self.subTest(argv=argv), contextlib.redirect_stdout(stream):
+                    code = main(argv)
+                    stream.flush()
+                self.assertEqual(code, expected_code)
+
+    def test_cli_returns_two_and_path_for_invalid_utf8_trace(self):
+        # R-M3
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "corrupt.jsonl"
+            bad.write_bytes(b"\xff\xfe\x00\x00")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = main(["inspect", str(bad)])
+            self.assertEqual(code, 2)
+            self.assertIn(str(bad), err.getvalue())
+            self.assertIn("UTF-8", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

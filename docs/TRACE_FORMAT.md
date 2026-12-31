@@ -32,7 +32,14 @@ ark diff expected.jsonl actual.jsonl \
   --ignore-path outputs.messages.0.trace_id
 ```
 
-Paths use dot notation relative to the compared event fields. Numeric segments address list indexes. Dict fields are removed from a comparison copy; indexed list items are replaced by a stable sentinel to preserve list positions. Missing paths have no effect. Input trace objects are never mutated.
+Paths use dot notation relative to the compared event fields. ASCII decimal segments (such as `0`, `1`) address list indexes or numeric dictionary keys. Dict fields are removed from the comparison view (or skipped during comparison). List index ignores skip comparison only when that index exists in **both** lists; out-of-bounds positions on unequal lists remain reported as `added`/`removed` with their real values (no synthetic sentinel is exposed). Missing paths have no effect. Input trace objects are never mutated.
+
+### Omitted fields vs explicit `null`
+Because diffing reads the five compared fields via `event.get(field)`:
+- An omitted `outputs` field behaves identically to `"outputs": null` (`same`).
+- An omitted `inputs` (or `token_usage`) field reads as `None`, which **differs** from an explicit empty object `{}` (`changed`).
+- Inside nested dictionaries, a missing key vs an explicit `null` value (`{"a": null}` vs `{}`) is reported as `changed` with status `added` or `removed`.
+- JSON booleans and integers (`true` vs `1`, `false` vs `0`) are treated as distinct types and reported as `changed`.
 
 Use ignore paths narrowly. Ignoring `kind`, `name`, or an entire `outputs` object can hide meaningful behavior changes. `metadata` is not compared by default, so `metadata.some_field` is unnecessary unless metadata becomes part of the comparison contract later.
 
